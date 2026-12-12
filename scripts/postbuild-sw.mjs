@@ -23,6 +23,42 @@ function walk(dir) {
   return results;
 }
 
+// Externalize inline <script> blocks (except JSON-LD) so strict CSP `script-src 'self'` works
+const initialFiles = walk(OUT_DIR);
+const inlineDir = path.join(OUT_DIR, '_next', 'static', 'inline');
+let externalizedCount = 0;
+
+for (const file of initialFiles) {
+  if (!file.endsWith('.html')) continue;
+  let html = fs.readFileSync(file, 'utf8');
+  let changed = false;
+
+  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs, body) => {
+    if (/\bsrc\s*=/i.test(attrs)) return full;
+    if (/type\s*=\s*["']application\/ld\+json["']/i.test(attrs)) return full;
+    const trimmed = body.trim();
+    if (!trimmed) return full;
+
+    fs.mkdirSync(inlineDir, { recursive: true });
+    const h = crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 12);
+    const jsName = `inline-${h}.js`;
+    const jsPath = path.join(inlineDir, jsName);
+    if (!fs.existsSync(jsPath)) {
+      fs.writeFileSync(jsPath, trimmed, 'utf8');
+    }
+    externalizedCount++;
+    changed = true;
+    const cleanAttrs = attrs.trim();
+    return cleanAttrs
+      ? `<script ${cleanAttrs} src="/_next/static/inline/${jsName}"></script>`
+      : `<script src="/_next/static/inline/${jsName}"></script>`;
+  });
+
+  if (changed) {
+    fs.writeFileSync(file, html, 'utf8');
+  }
+}
+
 const files = walk(OUT_DIR);
 const hash = crypto.createHash('sha256');
 const precacheUrls = new Set([
@@ -72,7 +108,7 @@ if (fs.existsSync(SW_PATH)) {
 }
 
 console.log(
-  `postbuild-sw: stamped buildId=${buildId}, precaching ${precacheUrls.size} URLs (${(
+  `postbuild-sw: externalized ${externalizedCount} inline scripts, stamped buildId=${buildId}, precaching ${precacheUrls.size} URLs (${(
     precacheBytes /
     (1024 * 1024)
   ).toFixed(2)} MB raw).`
