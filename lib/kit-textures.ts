@@ -26,7 +26,7 @@ import type { BenchThemeId } from './lab-settings';
  * Generates the exact Vinytics DL-ADTKP black PCB silkscreen panel texture.
  */
 export function createPanelTexture(maxAniso: number): THREE.CanvasTexture {
-  const scale = 24;
+  const scale = 28;
   const W = PW * scale;
   const H = PD * scale;
   const canvas = document.createElement('canvas');

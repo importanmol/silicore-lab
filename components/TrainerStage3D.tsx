@@ -2240,10 +2240,14 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
     };
 
     const tick = () => {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden) {
+        rafScheduled = false;
+        return;
+      }
       const now = performance.now();
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
+      let animating = false;
 
       // Smooth damped camera preset transitions
       if (camGoal.active) {
@@ -2255,6 +2259,7 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
         camState.phi = THREE.MathUtils.damp(camState.phi, camGoal.phi, lambda, dt);
         camState.dist = THREE.MathUtils.damp(camState.dist, camGoal.dist, lambda, dt);
         dirty = true;
+        animating = true;
         if (
           camState.target.distanceTo(camGoal.target) < 0.05 &&
           Math.abs(camState.dist - camGoal.dist) < 0.05 &&
@@ -2272,6 +2277,7 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
           if (entry.dropY < 0.015) entry.dropY = 0;
           entry.group.position.y = BB_TOP + entry.dropY;
           dirty = true;
+          if (entry.dropY > 0) animating = true;
         }
       }
 
@@ -2281,13 +2287,14 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
           if (entry.dropY < 0.015) entry.dropY = 0;
           entry.built.group.position.y = BB_TOP + entry.dropY;
           dirty = true;
+          if (entry.dropY > 0) animating = true;
         }
       }
 
       // Smooth progressive 3D jumper wire arch plug-in animations!
       for (const vis of wireObjects.values()) {
         if (vis.growProgress < 1) {
-          vis.growProgress = Math.min(1, vis.growProgress + dt * 1.45);
+          vis.growProgress = Math.min(1, vis.growProgress + dt * 2.2);
           const eased = 1 - Math.pow(1 - vis.growProgress, 2.4);
           const totalCount = vis.tube.geometry.index
             ? vis.tube.geometry.index.count
@@ -2299,6 +2306,7 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
             vis.pinB.visible = true;
           }
           dirty = true;
+          if (vis.growProgress < 1) animating = true;
         }
       }
 
@@ -2311,6 +2319,7 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
           lev.cur = THREE.MathUtils.damp(lev.cur, targetAngle, 18, dt);
           lev.pivot.rotation.x = lev.cur;
           dirty = true;
+          animating = true;
         }
       }
 
@@ -2320,32 +2329,51 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
         if (Math.abs(m.position.y - targetY) > 0.002) {
           m.position.y = THREE.MathUtils.damp(m.position.y, targetY, 22, dt);
           dirty = true;
+          animating = true;
         }
       }
 
       if (dirty && needsRenderLoop) {
-        dirty = false;
-
-        // Apply graphics mode & adaptive quality
+        // Apply graphics mode & adaptive quality ONLY when values actually change
         const gMode = propsRef.current.graphicsMode ?? (propsRef.current.lowQuality3D ? 'low' : 'auto');
         if (gMode === 'low' || isSoftwareGl) {
-          if (now - lastRenderMs < 33 && !camGoal.active) {
-            dirty = true;
+          if (now - lastRenderMs < 33 && !animating) {
             frameId = requestAnimationFrame(tick);
             return;
           }
-          renderer.setPixelRatio(1);
-          renderer.shadowMap.enabled = false;
+          if (appliedDpr !== 1) {
+            appliedDpr = 1;
+            renderer.setPixelRatio(1);
+          }
+          if (appliedShadows !== false) {
+            appliedShadows = false;
+            renderer.shadowMap.enabled = false;
+          }
         } else if (gMode === 'high') {
-          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
-          renderer.shadowMap.enabled = true;
+          const targetDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+          if (Math.abs(appliedDpr - targetDpr) > 0.01) {
+            appliedDpr = targetDpr;
+            renderer.setPixelRatio(targetDpr);
+          }
+          if (appliedShadows !== true) {
+            appliedShadows = true;
+            renderer.shadowMap.enabled = true;
+          }
         } else {
-          // Adaptive quality with hysteresis
           const baseDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-          renderer.setPixelRatio(Math.max(0.75, baseDpr * adaptiveScale));
-          renderer.shadowMap.enabled = adaptiveScale >= 0.85;
+          const targetDpr = Math.max(1, baseDpr * adaptiveScale);
+          if (Math.abs(appliedDpr - targetDpr) > 0.05) {
+            appliedDpr = targetDpr;
+            renderer.setPixelRatio(targetDpr);
+          }
+          const wantShadows = adaptiveScale >= 0.85;
+          if (appliedShadows !== wantShadows) {
+            appliedShadows = wantShadows;
+            renderer.shadowMap.enabled = wantShadows;
+          }
         }
 
+        dirty = false;
         const t0 = performance.now();
         updateCameraMatrix();
         renderer.render(scene, camera);
@@ -2354,18 +2382,18 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
 
         // Adaptive quality hysteresis update
         if (gMode === 'auto' && !isSoftwareGl) {
-          if (renderMs > 28) {
+          if (renderMs > 36) {
             slowStreak++;
             fastStreak = 0;
-            if (slowStreak >= 12 && adaptiveScale > 0.6) {
-              adaptiveScale = adaptiveScale > 0.8 ? 0.75 : 0.6;
+            if (slowStreak >= 18 && adaptiveScale > 0.75) {
+              adaptiveScale = 0.75;
               slowStreak = 0;
             }
           } else if (renderMs < 14) {
             fastStreak++;
             slowStreak = 0;
             if (fastStreak >= 45 && adaptiveScale < 1) {
-              adaptiveScale = adaptiveScale < 0.7 ? 0.75 : 1;
+              adaptiveScale = 1;
               fastStreak = 0;
             }
           } else {
@@ -2396,8 +2424,8 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
         }
       }
 
-      // True render-on-demand: only schedule next frame if an animation set dirty=true
-      if (dirty && !disposed && !document.hidden) {
+      // True render-on-demand: keep running while any animation is active, stop when idle
+      if ((animating || dirty) && !disposed && !document.hidden) {
         rafScheduled = true;
         frameId = requestAnimationFrame(tick);
       } else {
@@ -2410,6 +2438,8 @@ const TrainerStage3D = memo(function TrainerStage3D(props: TrainerStage3DProps) 
     let adaptiveScale = 1.0;
     let slowStreak = 0;
     let fastStreak = 0;
+    let appliedDpr = renderer.getPixelRatio();
+    let appliedShadows = renderer.shadowMap.enabled;
 
     const wakeLoop = () => {
       dirty = true;
