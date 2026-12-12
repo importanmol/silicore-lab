@@ -89,7 +89,7 @@ export const DEFAULT_LAB_SETTINGS: LabSettings = {
   geminiVoiceName: 'Kore',
   defaultPlaybackRate: 1,
   sfxEnabled: true,
-  benchTheme: 'oak',
+  benchTheme: 'blueprint',
   lowQuality3D: false,
   graphicsMode: 'auto',
   lowBandwidthMode: false,

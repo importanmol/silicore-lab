@@ -25,7 +25,6 @@ import HeaderMoreMenu from './HeaderMoreMenu';
 import PwaManager from './PwaManager';
 import type { DoubtContextPayload, DoubtMessage } from './DoubtChatModal';
 import { triggerPwaInstall, usePwaState } from '@/lib/pwa-install';
-import AntiScreenshotGuard from './AntiScreenshotGuard';
 import type { PlacedICLiveStatus } from './library/HoverCard';
 import type { LivePinLevel } from './library/PinoutSvg';
 
@@ -86,6 +85,7 @@ import {
   saveCircuitState,
   saveGuideState,
   saveHistorySnapshots,
+  saveSettingValue,
 } from '@/lib/lab-db';
 import {
   decodeBase64Audio,
@@ -1793,6 +1793,7 @@ export default function DigitalLabApp() {
     };
     setLabSettings(next);
     saveLabSettings(next);
+    void saveSettingValue('lab-settings', next);
     labSound.playSwitchClick(true);
     showToast(`Bench theme: ${nextTheme.label}`);
   }, [labSettings, showToast]);
@@ -1892,6 +1893,7 @@ export default function DigitalLabApp() {
                                 };
                                 setLabSettings(next);
                                 saveLabSettings(next);
+                                void saveSettingValue('lab-settings', next);
                                 setThemeMenuOpen(false);
                                 labSound.playSwitchClick(true);
                                 showToast(`Bench theme: ${t.label}`);
@@ -2207,9 +2209,6 @@ export default function DigitalLabApp() {
 
       {/* PWA INSTALL & UPDATE MANAGER */}
       <PwaManager hasBuiltSomething={circuit.wires.length > 0 || circuit.ics.length > 1} />
-
-      {/* ANTI-SCREENSHOT & CAPTURE PROTECTION SHIELD */}
-      <AntiScreenshotGuard />
     </div>
   );
 }
