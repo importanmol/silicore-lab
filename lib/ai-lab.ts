@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Anmol (https://github.com/importanmol) — All Rights Reserved. See LICENSE.
 import { askGemini, GeminiClientError, type GeminiContentTurn } from './gemini-client';
 import { resolveClientModelChain, type ModelPreference } from './lab-settings';
 import { IC_DEFS, IC_TYPES } from './circuit-engine';

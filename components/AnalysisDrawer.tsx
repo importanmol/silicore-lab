@@ -1,4 +1,5 @@
 'use client';
+// Copyright (c) 2026 Anmol (https://github.com/importanmol) — All Rights Reserved. See LICENSE.
 
 import React, { memo, useDeferredValue, useMemo, useRef, useState } from 'react';
 import { X, CheckCircle2, AlertTriangle, Table2, Delete, Crosshair } from 'lucide-react';

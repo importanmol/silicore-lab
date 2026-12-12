@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Anmol (https://github.com/importanmol) — All Rights Reserved. See LICENSE.
 import {
   IC_DEFS,
   icPinNode,

@@ -2,6 +2,8 @@
   "name": "ai-studio-applet",
   "version": "0.1.0",
   "private": true,
+  "author": "Anmol <importanmol@gmail.com> (https://github.com/importanmol)",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "dev": "next dev",
     "build": "next build && node scripts/postbuild-sw.mjs && node scripts/report-size.mjs --enforce",
