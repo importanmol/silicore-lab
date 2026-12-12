@@ -1,0 +1,52 @@
+{
+  "name": "Silicore Lab",
+  "short_name": "Silicore",
+  "description": "Interactive 3D Vinytics DL-ADTKP Digital Electronics Trainer Kit simulator with draggable jumper wires, precision magnifier loupe, step-by-step Boolean truth tables, and Gemini Hindi voice lab tutor.",
+  "start_url": "/lab?source=pwa",
+  "scope": "/",
+  "id": "/",
+  "display": "standalone",
+  "background_color": "#0a0d12",
+  "theme_color": "#10141b",
+  "orientation": "any",
+  "lang": "en",
+  "categories": ["education", "utilities"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Open lab",
+      "short_name": "Lab",
+      "url": "/lab"
+    },
+    {
+      "name": "Home",
+      "short_name": "Home",
+      "url": "/"
+    }
+  ]
+}

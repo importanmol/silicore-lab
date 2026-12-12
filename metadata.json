@@ -1,0 +1,6 @@
+{
+  "name": "DL-ADTKP 3D Digital Electronics Lab",
+  "description": "Interactive 3D Vinytics DL-ADTKP Digital Electronics Trainer Kit simulator with draggable jumper wires, step-by-step Boolean truth tables, and Gemini Hindi voice lab guide.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
