@@ -1,16 +1,18 @@
 import { askGemini, GeminiClientError, type GeminiContentTurn } from './gemini-client';
 import { resolveClientModelChain, type ModelPreference } from './lab-settings';
-import { IC_DEFS, IC_TYPES, nearestValidRailCol } from './circuit-engine';
-import { COLS, isValidNodeId } from './kit-geometry';
+import { IC_DEFS, IC_TYPES } from './circuit-engine';
 import { COMPONENT_BY_ID } from './components/registry';
+import { parseBooleanEquation } from './boolean-parser';
+import { compileEquationToPlan } from './circuit-compiler';
+import {
+  attachCompiledStepNarrations,
+  buildDeterministicStepNarration,
+  extractEquationFromTopic,
+  validateStepNarrationContent,
+} from './offline-guide';
 import type {
-  CameraPreset,
-  ExperimentAction,
   ExperimentPlan,
-  ExperimentStep,
-  ICType,
   NarrationPair,
-  WireColorName,
 } from './circuit-types';
 import {
   latinToDevanagariSpeech,
@@ -19,184 +21,56 @@ import {
 } from './narration-transliterator';
 import { latexToUnicode } from './latex-to-unicode';
 
-const VALID_COLORS = new Set<WireColorName>([
-  'red',
-  'black',
-  'blue',
-  'green',
-  'yellow',
-  'orange',
-  'white',
-  'purple',
-]);
+const EQUATION_EXTRACT_INSTRUCTION = `You are a Digital Electronics Lab assistant. Convert the student's request into a clean Boolean equation using operators +, ·, ⊕, ⊙, NOT(...) and single-letter variables A, B, C, D, E, F.
+Return JSON with: equation, title, titleHindi, outputLed (default 9). Never return breadboard coordinates, wires, or IC placements.`;
 
-const VALID_CAMERAS = new Set<CameraPreset>([
-  'bench',
-  'top',
-  'breadboard',
-  'inputs',
-  'outputs',
-  'power',
-]);
-
-function sanitizeNodeId(raw: string): string | null {
-  if (!raw || typeof raw !== 'string') return null;
-  let id = raw.trim();
-
-  const mRail = /^r:(tp|tn|mp|mn|bp|bn):(\d+)$/.exec(id);
-  if (mRail) {
-    const col = nearestValidRailCol(Number(mRail[2]));
-    id = `r:${mRail[1]}:${col}`;
-    return isValidNodeId(id) ? id : null;
-  }
-
-  const mHole = /^h:([01]):(\d+):([a-j])$/.exec(id);
-  if (mHole) {
-    const b = Number(mHole[1]);
-    const c = Math.max(0, Math.min(COLS - 1, Number(mHole[2])));
-    let row = mHole[3];
-    if (row === 'e') row = 'd';
-    if (row === 'f') row = 'g';
-    id = `h:${b}:${c}:${row}`;
-    return isValidNodeId(id) ? id : null;
-  }
-
-  return isValidNodeId(id) ? id : null;
-}
-
-const EXPERIMENT_SYSTEM_INSTRUCTION = `You are an expert Indian Computer Science & Digital Electronics Lab Professor guiding students live on a Vinytics DL-ADTKP 3D Digital Electronics Trainer Kit.
-
-You will receive a student's circuit prompt (in English, Hinglish, or Hindi) and generate a 100% electrically accurate, step-by-step interactive lab experiment blueprint in JSON, with EVERY step's voice narration written in clear, natural **Hindi Devanagari script (हिंदी देवनागरी)**!
-
-### AVAILABLE DIP-14 ICs & EXACT PINOUTS (CRITICAL — DO NOT MIX UP PINS!)
-Every IC has Pin 14 = +5V (VCC) and Pin 7 = GND.
-- 7400 (Quad 2-in NAND): Gate1=(1,2 -> out 3), Gate2=(4,5 -> out 6), Gate3=(9,10 -> out 8), Gate4=(12,13 -> out 11)
-- 7402 (Quad 2-in NOR — REVERSED!): Gate1=(2,3 -> out 1), Gate2=(5,6 -> out 4), Gate3=(8,9 -> out 10), Gate4=(11,12 -> out 13)
-- 7404 (Hex NOT / Inverter): (1->2), (3->4), (5->6), (9->8), (11->10), (13->12)
-- 7408 (Quad 2-in AND): Gate1=(1,2 -> out 3), Gate2=(4,5 -> out 6), Gate3=(9,10 -> out 8), Gate4=(12,13 -> out 11)
-- 7410 (Triple 3-in NAND): Gate1=(1,2,13 -> out 12), Gate2=(3,4,5 -> out 6), Gate3=(9,10,11 -> out 8)
-- 7411 (Triple 3-in AND): Gate1=(1,2,13 -> out 12), Gate2=(3,4,5 -> out 6), Gate3=(9,10,11 -> out 8)
-- 7420 (Dual 4-in NAND): Gate1=(1,2,4,5 -> out 6), Gate2=(9,10,12,13 -> out 8)
-- 7432 (Quad 2-in OR): Gate1=(1,2 -> out 3), Gate2=(4,5 -> out 6), Gate3=(9,10 -> out 8), Gate4=(12,13 -> out 11)
-- 7486 (Quad 2-in XOR): Gate1=(1,2 -> out 3), Gate2=(4,5 -> out 6), Gate3=(9,10 -> out 8), Gate4=(12,13 -> out 11)
-- 74266 (Quad 2-in XNOR): Gate1=(1,2 -> out 3), Gate2=(5,6 -> out 4), Gate3=(8,9 -> out 10), Gate4=(12,13 -> out 11)
-
-### EXACT DL-ADTKP BREADBOARD COORDINATES & NODE IDs
-- Two breadboards: board = 0 (upper, default) or board = 1 (lower). Columns are 0..59 (IC occupies col..col+6, so place ICs at e.g. col=10, col=24, col=38 with plenty of space!).
-- When an IC is placed at (board, col):
-  - Pin p in 1..7 is at column (col + p - 1) on the NEAR side (rows a, b, c, d share the column; NEVER use row e).
-    Example: Pin 1 -> h:0:{col}:c, Pin 2 -> h:0:{col+1}:c, Pin 3 -> h:0:{col+2}:d, Pin 7 (GND) -> h:0:{col+6}:b.
-  - Pin p in 8..14 is at column (col + 14 - p) on the FAR side (rows g, h, i, j share the column; NEVER use row f).
-    Example: Pin 14 (VCC) -> h:0:{col}:i, Pin 13 -> h:0:{col+1}:h, Pin 8 -> h:0:{col+6}:h.
-- Power Rails:
-  - Top +5V rail: "r:tp:10", "r:tp:12", "r:tp:20", "r:tp:24", "r:tp:28", "r:tp:38"
-  - Mid GND rail: "r:mn:16", "r:mn:18", "r:mn:24", "r:mn:30", "r:mn:34", "r:mn:44"
-- Trainer Kit Panel Sockets:
-  - +5V supply: "t:vcc0", "t:vcc1"
-  - GND supply: "t:gnd0", "t:gnd1"
-  - Input switches I0..I15: "t:s0" .. "t:s15" (prefer I9="t:s9", I8="t:s8", I7="t:s7", I6="t:s6" for 2-4 inputs!)
-  - Output LEDs O0..O15: "t:l0" .. "t:l15" (prefer O9="t:l9", O8="t:l8"!)
-
-### MANDATORY BUILD RULES
-1. ALWAYS begin Step 1 with action { type: "clear" } and introduce the experiment and Boolean equation in Hindi Devanagari.
-2. ALWAYS wire +5V ("t:vcc0" -> "r:tp:20", red) and GND ("t:gnd0" -> "r:mn:24", black), AND wire Pin 14 (h:0:{col}:i -> r:tp:{col}, red) and Pin 7 (h:0:{col+6}:b -> r:mn:{col+6}, black) for EVERY SINGLE IC!
-3. Double-check every pin calculation: col + (pin - 1) for pins 1..7, and col + (14 - pin) for pins 8..14!
-4. After finishing all wiring, include 4 live test steps (phase: "test_input") using action { type: "set_switches", switches: [...] } for key input combinations (for 2 variables, test ALL 4 rows: 00, 01, 10, 11; for 3 variables, test 4 representative rows including ON and OFF cases) and explain the exact intermediate pin value and final LED ON/OFF status in Hindi Devanagari!
-5. Write EVERY step's narration as a sentence-aligned array "narrationPairs" of { caption, speech } objects:
-   - "caption": natural Hinglish in ROMAN script (technical English words stay in English).
-   - "speech": the EXACT SAME sentence in pure DEVANAGARI script for TTS, with English words transliterated (attach -> अटैच, wire -> वायर, breadboard -> ब्रेडबोर्ड, gate -> गेट, ground -> ग्राउंड, LED -> एलईडी, switch -> स्विच), IC numbers spoken digit-by-digit (7408 -> सेवन फोर जीरो एट, 74266 -> सेवन फोर टू सिक्स सिक्स), pin/other numbers as English words in Devanagari (pin 14 -> पिन फोर्टीन, pin 7 -> पिन सेवन, +5V -> प्लस फाइव वोल्ट), and symbols spoken (A + B -> ए प्लस बी, A' -> ए नॉट, A·B -> ए एंड बी, ⊕ -> एक्स-ओआर). NO Latin letters [A-Za-z] and NO digits [0-9] anywhere in "speech"! Use "।" or "," for pauses.
-   - Few-shot examples:
-     Example 1: { "caption": "Ab hum breadboard par IC 7408 lagate hain.", "speech": "अब हम ब्रेडबोर्ड पर आईसी सेवन फोर जीरो एट लगाते हैं।" }
-     Example 2: { "caption": "Ye Quad 2-input AND gate hai, iska pin 14 +5V aur pin 7 GND par attach karo.", "speech": "ये क्वाड टू इनपुट एंड गेट है, इसका पिन फोर्टीन प्लस फाइव वोल्ट और पिन सेवन ग्राउंड पर अटैच करो।" }
-     Example 3: { "caption": "Boolean equation A · B aur A ⊕ B ko LED O9 par verify karte hain.", "speech": "बूलियन इक्वेशन ए एंड बी और ए एक्स-ओआर बी को एलईडी ओ नाइन पर वेरिफाई करते हैं।" }
-6. Set "equation" using clean parser-friendly syntax like "NOT(A + B)", "A ⊕ B", "A · B + C", "NOT(A · B)" where variables match "inputMap" keys ("A", "B", "C", "D").`;
-
-const EXPERIMENT_RESPONSE_SCHEMA = {
+const EQUATION_EXTRACT_SCHEMA = {
   type: 'OBJECT',
   properties: {
-    title: { type: 'STRING', description: 'Short English experiment title' },
-    titleHindi: { type: 'STRING', description: 'Short Hindi Devanagari title' },
-    equation: {
-      type: 'STRING',
-      description: 'Boolean equation using A, B, C, D and +, ·, ⊕, NOT(...)',
-    },
-    inputBindings: {
-      type: 'ARRAY',
-      description: 'Mapping of variables A, B, C, D to switch index 0..15',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          variable: { type: 'STRING' },
-          switchIndex: { type: 'INTEGER' },
-        },
-        required: ['variable', 'switchIndex'],
-      },
-    },
-    outputLed: { type: 'INTEGER', description: 'Primary output LED index 0..15' },
+    equation: { type: 'STRING', description: 'Parser-friendly Boolean equation e.g. A · B + C' },
+    title: { type: 'STRING' },
+    titleHindi: { type: 'STRING' },
+    outputLed: { type: 'INTEGER' },
+  },
+  required: ['equation', 'title', 'titleHindi', 'outputLed'],
+};
+
+const NARRATION_ONLY_INSTRUCTION = `You are an Indian Digital Electronics Lab Professor writing friendly Hinglish captions and Devanagari TTS speech for an ALREADY-COMPILED list of breadboard steps.
+Rules:
+1. Keep the EXACT same number of steps and stepNumber order. Never invent or change IC types, pin numbers, column/row numbers, or wire colours.
+2. For each step write "narrationPairs": array of { "caption", "speech" } objects.
+   - "caption": natural Hinglish in Roman script (technical English words stay in English). Mention the exact IC, pin(s), column/row, and colour from the step description.
+   - "speech": EXACT SAME sentence in pure Devanagari script for TTS, with English words transliterated (attach -> अटैच, wire -> वायर, breadboard -> ब्रेडबोर्ड, gate -> गेट, ground -> ग्राउंड, LED -> एलईडी, switch -> स्विच), IC numbers digit-by-digit (7408 -> सेवन फोर जीरो एट), pins as English words in Devanagari (pin 14 -> पिन फोर्टीन, pin 7 -> पिन सेवन). NO [A-Za-z0-9] anywhere in "speech"!
+Few-shot examples:
+- { "caption": "Ab hum breadboard BB1 column 5 par IC 7408 lagate hain.", "speech": "अब हम ब्रेडबोर्ड बीबी वन कॉलम फाइव पर आईसी सेवन फोर जीरो एट लगाते हैं।" }
+- { "caption": "Ab red wire se pin 14 ko +5V rail par attach karo.", "speech": "अब रेड वायर से पिन फोर्टीन को प्लस फाइव वोल्ट रेल पर अटैच करो।" }`;
+
+const NARRATION_ONLY_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
     steps: {
       type: 'ARRAY',
       items: {
         type: 'OBJECT',
         properties: {
           stepNumber: { type: 'INTEGER' },
-          title: { type: 'STRING' },
-          phase: { type: 'STRING' },
           narrationPairs: {
             type: 'ARRAY',
-            description: 'Sentence-aligned { caption, speech } pairs',
             items: {
               type: 'OBJECT',
               properties: {
-                caption: {
-                  type: 'STRING',
-                  description: 'Natural Hinglish sentence in Roman script',
-                },
-                speech: {
-                  type: 'STRING',
-                  description: 'Pure Devanagari transliteration with zero A-Z or 0-9',
-                },
+                caption: { type: 'STRING' },
+                speech: { type: 'STRING' },
               },
               required: ['caption', 'speech'],
             },
           },
-          cameraFocus: { type: 'STRING' },
-          actions: {
-            type: 'ARRAY',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                type: {
-                  type: 'STRING',
-                  description: 'One of: clear, place_ic, add_wire, set_switches, highlight_node',
-                },
-                icType: { type: 'STRING' },
-                board: { type: 'INTEGER' },
-                col: { type: 'INTEGER' },
-                a: { type: 'STRING' },
-                b: { type: 'STRING' },
-                color: { type: 'STRING' },
-                nodeId: { type: 'STRING' },
-                switches: {
-                  type: 'ARRAY',
-                  items: {
-                    type: 'OBJECT',
-                    properties: {
-                      index: { type: 'INTEGER' },
-                      value: { type: 'INTEGER' },
-                    },
-                    required: ['index', 'value'],
-                  },
-                },
-              },
-              required: ['type'],
-            },
-          },
         },
-        required: ['stepNumber', 'title', 'phase', 'narrationPairs', 'cameraFocus', 'actions'],
+        required: ['stepNumber', 'narrationPairs'],
       },
     },
   },
-  required: ['title', 'titleHindi', 'equation', 'inputBindings', 'outputLed', 'steps'],
+  required: ['steps'],
 };
 
 async function callWithFallback(
@@ -268,166 +142,125 @@ export async function generateExperimentClient(options: {
     throw new Error('Please enter a circuit prompt.');
   }
 
-  const requestContents = `Design a complete, electrically verified DL-ADTKP lab experiment for this student request:\n"${prompt}"`;
+  let equation = prompt;
+  let customTitle: string | undefined;
+  let customTitleHindi: string | undefined;
+  let outputLed = 9;
+  let modelUsed = 'deterministic-compiler';
 
-  let result = await callWithFallback(
-    options.modelPreference,
-    'generate',
-    options.customModelId,
-    (model) =>
-      askGemini({
-        model,
-        contents: requestContents,
-        systemInstruction: EXPERIMENT_SYSTEM_INSTRUCTION,
-        jsonMode: true,
-        responseSchema: EXPERIMENT_RESPONSE_SCHEMA,
-      })
-  );
-
-  let parsed = JSON.parse(result.text) as Record<string, unknown>;
-
-  const collectErrors = (p: Record<string, unknown>): string[] => {
-    const errs: string[] = [];
-    const rawSteps = Array.isArray(p.steps) ? (p.steps as Array<Record<string, unknown>>) : [];
-    for (const st of rawSteps) {
-      const pairs = Array.isArray(st.narrationPairs)
-        ? (st.narrationPairs as Array<Record<string, unknown>>)
-        : [];
-      for (const pair of pairs) {
-        const err = validateSpeech(String(pair?.caption || ''), String(pair?.speech || ''));
-        if (err) errs.push(err);
-      }
-    }
-    return errs;
-  };
-
-  const firstErrors = collectErrors(parsed);
-  if (firstErrors.length > 0) {
+  // Step 1: If the prompt is not already a valid Boolean equation, ask Gemini ONLY for the equation
+  const directParse = parseBooleanEquation(prompt);
+  if (!directParse.ok) {
     try {
-      const retryResult = await callWithFallback(
+      const extResult = await callWithFallback(
         options.modelPreference,
         'generate',
         options.customModelId,
         (model) =>
           askGemini({
             model,
-            contents: `${requestContents}\n\nPREVIOUS OUTPUT VALIDATION ERRORS (fix these so speech has zero [A-Za-z0-9] and matches caption sentence count):\n- ${firstErrors.slice(0, 5).join('\n- ')}`,
-            systemInstruction: EXPERIMENT_SYSTEM_INSTRUCTION,
+            contents: `Student request: "${prompt}"`,
+            systemInstruction: EQUATION_EXTRACT_INSTRUCTION,
             jsonMode: true,
-            responseSchema: EXPERIMENT_RESPONSE_SCHEMA,
+            responseSchema: EQUATION_EXTRACT_SCHEMA,
           })
       );
-      parsed = JSON.parse(retryResult.text) as Record<string, unknown>;
-      result = retryResult;
-    } catch {
-      // Deterministic safety net below repairs any remaining invalid pairs
-    }
-  }
-
-  const inputMap: Record<string, number> = {};
-  if (Array.isArray(parsed.inputBindings)) {
-    for (const b of parsed.inputBindings as Array<Record<string, unknown>>) {
-      const key = String(b.variable || '').toUpperCase().slice(0, 1);
-      const idx = Math.max(0, Math.min(15, Number(b.switchIndex) || 0));
-      if (key && /[A-H]/.test(key)) inputMap[key] = idx;
-    }
-  }
-  if (Object.keys(inputMap).length === 0) {
-    inputMap.A = 9;
-    inputMap.B = 8;
-  }
-
-  const outputLed = Math.max(0, Math.min(15, Number(parsed.outputLed ?? 9)));
-
-  const steps: ExperimentStep[] = (Array.isArray(parsed.steps) ? parsed.steps : []).map(
-    (s: Record<string, unknown>, idx: number) => {
-      const rawActions = Array.isArray(s.actions) ? s.actions : [];
-      const actions: ExperimentAction[] = [];
-
-      for (const a of rawActions as Record<string, unknown>[]) {
-        if (a.type === 'clear') {
-          actions.push({ type: 'clear' });
-        } else if (a.type === 'place_ic') {
-          const icType = String(a.icType || '7408') as ICType;
-          if (IC_TYPES.includes(icType) && IC_DEFS[icType]) {
-            actions.push({
-              type: 'place_ic',
-              icType,
-              board: Number(a.board) === 1 ? 1 : 0,
-              col: Math.max(0, Math.min(COLS - 7, Number(a.col) || 12)),
-            });
-          }
-        } else if (a.type === 'add_wire') {
-          const na = sanitizeNodeId(String(a.a || ''));
-          const nb = sanitizeNodeId(String(a.b || ''));
-          const color = VALID_COLORS.has(a.color as WireColorName)
-            ? (a.color as WireColorName)
-            : 'yellow';
-          if (na && nb && na !== nb) {
-            actions.push({ type: 'add_wire', a: na, b: nb, color });
-          }
-        } else if (a.type === 'set_switches' && Array.isArray(a.switches)) {
-          const switches = a.switches
-            .map((sw: Record<string, unknown>) => ({
-              index: Math.max(0, Math.min(15, Number(sw.index) || 0)),
-              value: (Number(sw.value) ? 1 : 0) as 0 | 1,
-            }))
-            .filter((sw) => !Number.isNaN(sw.index));
-          if (switches.length > 0) {
-            actions.push({ type: 'set_switches', switches });
-          }
-        } else if (a.type === 'highlight_node') {
-          const n = sanitizeNodeId(String(a.nodeId || ''));
-          if (n) actions.push({ type: 'highlight_node', nodeId: n });
-        }
+      const ext = JSON.parse(extResult.text) as Record<string, unknown>;
+      if (typeof ext.equation === 'string' && ext.equation.trim()) {
+        equation = ext.equation.trim();
       }
+      if (typeof ext.title === 'string' && ext.title.trim()) customTitle = ext.title.trim();
+      if (typeof ext.titleHindi === 'string' && ext.titleHindi.trim()) {
+        customTitleHindi = ext.titleHindi.trim();
+      }
+      if (typeof ext.outputLed === 'number' && ext.outputLed >= 0 && ext.outputLed <= 15) {
+        outputLed = Math.floor(ext.outputLed);
+      }
+      modelUsed = extResult.model;
+    } catch (err) {
+      if (
+        err instanceof GeminiClientError &&
+        (err.code === 'no_key' || err.code === 'invalid_key' || err.code === 'blocked')
+      ) {
+        throw err;
+      }
+      equation = extractEquationFromTopic(prompt);
+    }
+  }
 
-      const cam = VALID_CAMERAS.has(s.cameraFocus as CameraPreset)
-        ? (s.cameraFocus as CameraPreset)
-        : 'breadboard';
+  // Step 2: Deterministic Compiler + Full 2^n Dry-Run Verifier (R1 & R3)
+  const compiled = compileEquationToPlan({ equation, outputLed });
+  if (!compiled.ok) {
+    throw new Error(compiled.error);
+  }
 
-      const validPhases = [
-        'setup',
-        'place_ic',
-        'power_wire',
-        'signal_wire',
-        'test_input',
-        'summary',
-      ] as const;
-      const phase = validPhases.includes(s.phase as (typeof validPhases)[number])
-        ? (s.phase as ExperimentStep['phase'])
-        : 'signal_wire';
+  let plan = attachCompiledStepNarrations(compiled.plan, compiled.stepMeta);
+  if (customTitle) plan = { ...plan, title: customTitle };
+  if (customTitleHindi) plan = { ...plan, titleHindi: customTitleHindi };
 
-      const { pairs } = normalizeAndValidateStepPairs(
-        s.narrationPairs,
-        typeof s.narrationHindi === 'string' ? s.narrationHindi : undefined
-      );
-      const narrationCaption = pairs.map((p) => p.caption).join(' ');
-      const narrationHindi = pairs.map((p) => p.speech).join(' ');
+  // Step 3: Optionally ask Gemini for richer Hinglish+Devanagari narration ONLY (never layout/actions)
+  try {
+    const stepSummary = compiled.stepMeta.map((m, idx) => ({
+      stepNumber: m.stepNumber,
+      title: plan.steps[idx].title,
+      phase: m.phase,
+      icType: m.icType,
+      pinsInvolved: m.pinsInvolved,
+      fromLabel: m.fromLabel,
+      toLabel: m.toLabel,
+      wireColor: m.wireColor,
+    }));
 
-      return {
-        stepNumber: idx + 1,
-        title: String(s.title || `Step ${idx + 1}`),
-        phase,
-        narrationHindi,
-        narrationCaption,
-        narrationPairs: pairs,
-        cameraFocus: cam,
-        actions,
+    const narRes = await callWithFallback(
+      options.modelPreference,
+      'generate',
+      options.customModelId,
+      (model) =>
+        askGemini({
+          model,
+          contents: `Write natural Hinglish captions + pure Devanagari TTS speech for each compiled step:\n${JSON.stringify(stepSummary)}`,
+          systemInstruction: NARRATION_ONLY_INSTRUCTION,
+          jsonMode: true,
+          responseSchema: NARRATION_ONLY_SCHEMA,
+        })
+    );
+    modelUsed = narRes.model;
+    const narJson = JSON.parse(narRes.text) as { steps?: Array<Record<string, unknown>> };
+    if (Array.isArray(narJson.steps)) {
+      const byNum = new Map<number, unknown>();
+      for (const st of narJson.steps) {
+        byNum.set(Number(st.stepNumber), st.narrationPairs);
+      }
+      plan = {
+        ...plan,
+        steps: plan.steps.map((step, idx) => {
+          const meta = compiled.stepMeta[idx];
+          const rawPairs = byNum.get(step.stepNumber);
+          const { pairs, validationErrors } = normalizeAndValidateStepPairs(rawPairs);
+          const contentErr =
+            pairs.length > 0
+              ? validateStepNarrationContent(pairs.map((p) => p.caption).join(' '), meta)
+              : 'Empty narration';
+
+          const finalPairs =
+            pairs.length > 0 && validationErrors.length === 0 && !contentErr
+              ? pairs
+              : buildDeterministicStepNarration(step, meta);
+
+          return {
+            ...step,
+            narrationPairs: finalPairs,
+            narrationCaption: finalPairs.map((p) => p.caption).join(' '),
+            narrationHindi: finalPairs.map((p) => p.speech).join(' '),
+          };
+        }),
       };
     }
-  );
+  } catch {
+    // Deterministic template narration is already attached on every step
+  }
 
-  const plan: ExperimentPlan = {
-    title: String(parsed.title || 'Digital Logic Experiment'),
-    titleHindi: String(parsed.titleHindi || 'डिजिटल इलेक्ट्रॉनिक्स प्रयोग'),
-    equation: String(parsed.equation || 'A + B'),
-    inputMap,
-    outputLed,
-    steps,
-  };
-
-  return { plan, modelUsed: result.model };
+  return { plan, modelUsed };
 }
 
 export async function askDoubtClient(options: {

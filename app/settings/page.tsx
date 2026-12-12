@@ -744,6 +744,34 @@ export default function SettingsPage() {
           </div>
 
           <div className="flex items-center justify-between rounded-lg border border-[#252d3a] bg-[#161b24] px-3.5 py-3">
+            <div>
+              <div className="text-xs font-semibold text-white">
+                Pause after every step (tap Next)
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Wait for you to tap Next before moving to the next assembly step
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(settings.pauseAfterEveryStep)}
+              onClick={() =>
+                updateSettings({ pauseAfterEveryStep: !settings.pauseAfterEveryStep })
+              }
+              className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                settings.pauseAfterEveryStep ? 'bg-[#f97316]' : 'bg-[#2c3442]'
+              }`}
+            >
+              <span
+                className={`block h-4 w-4 rounded-full bg-white transition-transform ${
+                  settings.pauseAfterEveryStep ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between rounded-lg border border-[#252d3a] bg-[#161b24] px-3.5 py-3">
             <div className="flex items-center gap-2.5">
               <Volume2 className="h-4 w-4 text-slate-300" />
               <div>

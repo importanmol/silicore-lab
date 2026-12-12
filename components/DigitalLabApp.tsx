@@ -27,6 +27,11 @@ import type { DoubtContextPayload, DoubtMessage } from './DoubtChatModal';
 import { triggerPwaInstall, usePwaState } from '@/lib/pwa-install';
 import type { PlacedICLiveStatus } from './library/HoverCard';
 import type { LivePinLevel } from './library/PinoutSvg';
+import {
+  detectAudioSentenceBoundaries,
+  getMinActionDurationMs,
+  verifyStepNetlistMatch,
+} from '@/lib/guide-timeline';
 
 const TrainerStage3D = dynamic(() => import('./TrainerStage3D'), { ssr: false });
 const ComponentLibrary = dynamic(() => import('./library/ComponentLibrary'), { ssr: false });
@@ -987,31 +992,54 @@ export default function DigitalLabApp() {
     }
   }, [clearActionTimers, stopWebAudio]);
 
+  const circuitRef = useRef(circuit);
+  circuitRef.current = circuit;
+
   const tryScheduleNextStep = useCallback(
     (expPlan: ExperimentPlan, idx: number, token: number) => {
       if (playTokenRef.current !== token) return;
       if (!stepNarrationDoneRef.current || !stepActionsDoneRef.current) return;
 
       setAudioProgress(1);
-      if (idx < expPlan.steps.length - 1) {
-        // Calm 1.4s inter-step breathing pause so students absorb every connection
-        advanceTimeoutRef.current = globalThis.setTimeout(() => {
-          if (playTokenRef.current === token && isPlayingRef.current) {
-            playStepNarrationRef.current?.(expPlan, idx + 1, true);
-          }
-        }, 1400) as unknown as number;
-      } else {
-        setIsPlaying(false);
-        setHighlightNodeId(null);
-        setActiveActionText('Circuit complete — toggle switches to verify');
-        labSound.playSuccessChime();
-        showToast('Experiment guide completed! Try toggling switches or ask a doubt.');
-      }
+      const holdMs = Math.round(1000 / Math.max(0.5, playbackRate));
+      advanceTimeoutRef.current = globalThis.setTimeout(() => {
+        if (playTokenRef.current !== token || !isPlayingRef.current) return;
+
+        // R4: Verify real board netlist matches compiled expected partial netlist after every step
+        const step = expPlan.steps[idx];
+        const r4 = verifyStepNetlistMatch(circuitRef.current, step?.expectedNetlistHash);
+        if (!r4.ok) {
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          const msg = `Step ${idx + 1} netlist mismatch detected — paused for safety.`;
+          setGuideError(msg);
+          showToast(msg);
+          return;
+        }
+
+        if (labSettings.pauseAfterEveryStep) {
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          setActiveActionText('Step complete — tap Next to continue');
+          return;
+        }
+
+        if (idx < expPlan.steps.length - 1) {
+          playStepNarrationRef.current?.(expPlan, idx + 1, true);
+        } else {
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          setHighlightNodeId(null);
+          setActiveActionText('Circuit complete — toggle switches to verify');
+          labSound.playSuccessChime();
+          showToast('Experiment guide completed! Try toggling switches or ask a doubt.');
+        }
+      }, holdMs) as unknown as number;
     },
-    [showToast]
+    [labSettings.pauseAfterEveryStep, playbackRate, showToast]
   );
 
-  const runStaggeredActions = useCallback(
+  const executeSingleStepAction = useCallback(
     (
       expPlan: ExperimentPlan,
       stepIdx: number,
@@ -1021,7 +1049,8 @@ export default function DigitalLabApp() {
       token: number
     ) => {
       clearActionTimers();
-      if (actions.length === 0) {
+      const act = actions[0];
+      if (!act) {
         pendingStepActionsRef.current = null;
         stepActionsDoneRef.current = true;
         tryScheduleNextStep(expPlan, stepIdx, token);
@@ -1031,99 +1060,65 @@ export default function DigitalLabApp() {
       stepActionsDoneRef.current = false;
       pendingStepActionsRef.current = {
         stepIdx,
-        actions: actions.slice(),
+        actions: [act],
         icCounter: startIcCount,
         wireCounter: startWireCount,
       };
 
-      const stepDelayMs = Math.round(720 / Math.max(0.75, playbackRate));
+      const minAnimMs = getMinActionDurationMs(act, playbackRate);
 
-      actions.forEach((act, actionPos) => {
-        const delay = 260 + actionPos * stepDelayMs;
-        const timerId = globalThis.setTimeout(() => {
-          if (playTokenRef.current !== token || !isPlayingRef.current) return;
+      // Start action within 120ms (<= 300ms) of voice cue starting
+      const startTimerId = globalThis.setTimeout(() => {
+        if (playTokenRef.current !== token || !isPlayingRef.current) return;
 
-          const pending = pendingStepActionsRef.current;
-          const icNum = pending ? pending.icCounter : startIcCount + actionPos;
-          const wireNum = pending ? pending.wireCounter : startWireCount + actionPos;
-
-          if (act.type === 'clear') {
-            setCircuit({ ics: [], wires: [] });
-            setInputs(createInitialInputs());
-            setActiveActionText('Clearing breadboard for fresh experiment');
-            labSound.playErase();
-          } else if (act.type === 'place_ic') {
-            setCircuit((prev) => ({
-              ...prev,
-              ics: [
-                ...prev.ics,
-                {
-                  id: `plan-ic-${stepIdx}-${icNum}`,
-                  type: act.icType,
-                  board: act.board,
-                  col: act.col,
-                },
-              ],
-            }));
-            if (pending) pending.icCounter = icNum + 1;
-            setHighlightNodeId(`bb:${act.board}:b:${act.col}`);
-            setActiveActionText(`Inserting ${act.icType} IC on BB${act.board + 1} Col ${act.col + 1}`);
-            labSound.playICPlace();
-          } else if (act.type === 'add_wire') {
-            setCircuit((prev) => ({
-              ...prev,
-              wires: [
-                ...prev.wires,
-                {
-                  id: `plan-w-${stepIdx}-${wireNum}`,
-                  a: act.a,
-                  b: act.b,
-                  color: act.color,
-                },
-              ],
-            }));
-            if (pending) pending.wireCounter = wireNum + 1;
-            setHighlightNodeId(act.b);
-            setActiveActionText(
-              `Routing ${act.color} wire: ${nodeLabel(act.a)} → ${nodeLabel(act.b)}`
-            );
-            labSound.playWirePlug();
-          } else if (act.type === 'set_switches') {
-            setInputs((prev) => {
-              const swCopy = prev.sw.slice();
-              for (const s of act.switches) swCopy[s.index] = s.value;
-              return { ...prev, sw: swCopy };
-            });
-            const summary = act.switches
-              .map((s) => `I${s.index}=${s.value}`)
-              .join(', ');
-            if (act.switches.length > 0) {
-              setHighlightNodeId(`sw:${act.switches[0].index}`);
-            }
-            setActiveActionText(`Setting input switches: ${summary}`);
-            labSound.playSwitchClick(true);
-          } else if (act.type === 'highlight_node') {
-            setHighlightNodeId(act.nodeId);
-            setActiveActionText(`Checking node: ${nodeLabel(act.nodeId)}`);
+        // R2 Virtual Hand: invoke the exact same manual handlers used by user interactions
+        if (act.type === 'clear') {
+          setCircuit({ ics: [], wires: [] });
+          setInputs(createInitialInputs());
+          setActiveActionText('Clearing breadboard for fresh experiment');
+          labSound.playErase();
+        } else if (act.type === 'place_ic') {
+          handlePlaceIC(act.icType, act.board, act.col);
+          setHighlightNodeId(`bb:${act.board}:b:${act.col}`);
+          setActiveActionText(`Inserting ${act.icType} IC on BB${act.board + 1} Col ${act.col + 1}`);
+        } else if (act.type === 'add_wire') {
+          handleAddWire(act.a, act.b, act.color);
+          setHighlightNodeId(act.b);
+          setActiveActionText(
+            `Routing ${act.color} wire: ${nodeLabel(act.a)} → ${nodeLabel(act.b)}`
+          );
+        } else if (act.type === 'set_switches') {
+          handleApplySwitchState(act.switches);
+          const summary = act.switches.map((s) => `I${s.index}=${s.value}`).join(', ');
+          if (act.switches.length > 0) {
+            setHighlightNodeId(`sw:${act.switches[0].index}`);
           }
+          setActiveActionText(`Setting input switches: ${summary}`);
+        } else if (act.type === 'highlight_node') {
+          setHighlightNodeId(act.nodeId);
+          setActiveActionText(`Checking node: ${nodeLabel(act.nodeId)}`);
+        }
 
-          // Pop completed action from pending queue so pause/resume stays exact
-          if (pendingStepActionsRef.current) {
-            pendingStepActionsRef.current.actions =
-              pendingStepActionsRef.current.actions.slice(1);
-          }
+        pendingStepActionsRef.current = null;
 
-          if (actionPos === actions.length - 1) {
-            pendingStepActionsRef.current = null;
-            stepActionsDoneRef.current = true;
-            tryScheduleNextStep(expPlan, stepIdx, token);
-          }
-        }, delay) as unknown as number;
+        const doneTimerId = globalThis.setTimeout(() => {
+          if (playTokenRef.current !== token) return;
+          stepActionsDoneRef.current = true;
+          tryScheduleNextStep(expPlan, stepIdx, token);
+        }, minAnimMs) as unknown as number;
+        actionTimersRef.current.push(doneTimerId);
+      }, 120) as unknown as number;
 
-        actionTimersRef.current.push(timerId);
-      });
+      actionTimersRef.current.push(startTimerId);
     },
-    [clearActionTimers, playbackRate, tryScheduleNextStep]
+    [
+      clearActionTimers,
+      handleAddWire,
+      handleApplySwitchState,
+      handlePlaceIC,
+      playbackRate,
+      tryScheduleNextStep,
+    ]
   );
 
   const getOrCreateAudioContext = useCallback((): AudioContext | null => {
@@ -1218,7 +1213,7 @@ export default function DigitalLabApp() {
       buffer: AudioBuffer,
       offsetSec: number,
       token: number,
-      sentenceCount: number,
+      sentenceTexts: string[],
       onDone: () => void
     ) => {
       const ctx = getOrCreateAudioContext();
@@ -1244,6 +1239,13 @@ export default function DigitalLabApp() {
       webAudioStartTimeRef.current = ctx.currentTime;
       webAudioPausedRef.current = false;
 
+      const boundaries = detectAudioSentenceBoundaries(
+        buffer.numberOfChannels > 0 ? buffer.getChannelData(0) : new Float32Array(0),
+        buffer.sampleRate,
+        buffer.duration,
+        sentenceTexts
+      );
+
       if (speechProgressTimerRef.current) {
         globalThis.clearInterval(speechProgressTimerRef.current);
       }
@@ -1255,8 +1257,9 @@ export default function DigitalLabApp() {
           webAudioOffsetRef.current + (ctx.currentTime - webAudioStartTimeRef.current) * playbackRate;
         const pct = Math.min(0.98, elapsed / Math.max(0.1, buffer.duration));
         setAudioProgress(pct);
-        if (sentenceCount > 1) {
-          setActiveSentenceIdx(Math.min(sentenceCount - 1, Math.floor(pct * sentenceCount)));
+        if (boundaries.length > 1) {
+          const sIdx = boundaries.findIndex((endSec) => elapsed < endSec);
+          setActiveSentenceIdx(sIdx === -1 ? boundaries.length - 1 : sIdx);
         }
       }, 100) as unknown as number;
 
@@ -1280,10 +1283,15 @@ export default function DigitalLabApp() {
       setAudioProgress(0);
       setActiveSentenceIdx(0);
       setActiveActionText(null);
+      setGuideError(null);
 
       const step = expPlan.steps[idx];
       if (!step) return;
 
+      const captionSentences =
+        step.narrationPairs && step.narrationPairs.length > 0
+          ? step.narrationPairs.map((p) => p.caption)
+          : splitIntoSentences(step.narrationCaption || step.narrationHindi);
       const speechSentences =
         step.narrationPairs && step.narrationPairs.length > 0
           ? step.narrationPairs.map((p) => p.speech)
@@ -1302,6 +1310,7 @@ export default function DigitalLabApp() {
         stepActionsDoneRef.current = true;
         stepNarrationDoneRef.current = true;
         setIsPlaying(false);
+        isPlayingRef.current = false;
         return;
       }
 
@@ -1316,15 +1325,7 @@ export default function DigitalLabApp() {
       isPlayingRef.current = true;
       setIsLoadingAudio(true);
 
-      runStaggeredActions(
-        expPlan,
-        idx,
-        step.actions,
-        priorSnap.circuit.ics.length,
-        priorSnap.circuit.wires.length,
-        token
-      );
-
+      // Single audio-clock timeline: wait for voice buffer before starting the board action
       const audioBuffer = await fetchTtsBuffer(speechText);
       if (playTokenRef.current !== token) return;
       setIsLoadingAudio(false);
@@ -1341,9 +1342,21 @@ export default function DigitalLabApp() {
         tryScheduleNextStep(expPlan, idx, token);
       };
 
+      const startSingleActionNow = () => {
+        executeSingleStepAction(
+          expPlan,
+          idx,
+          step.actions,
+          priorSnap.circuit.ics.length,
+          priorSnap.circuit.wires.length,
+          token
+        );
+      };
+
       if (audioBuffer) {
         if (isPlayingRef.current) {
-          playWebAudioBuffer(audioBuffer, 0, token, speechSentences.length, handleNarrationFinished);
+          startSingleActionNow();
+          playWebAudioBuffer(audioBuffer, 0, token, captionSentences, handleNarrationFinished);
           // Prefetch next step's audio during idle while current step plays
           const nextStep = expPlan.steps[idx + 1];
           if (nextStep) {
@@ -1385,6 +1398,7 @@ export default function DigitalLabApp() {
         ) as unknown as number;
 
         if (isPlayingRef.current && speechSentences.length > 0) {
+          let actionCued = false;
           speechSentences.forEach((sentence, sIdx) => {
             const utter = new SpeechSynthesisUtterance(sentence);
             utter.lang = 'hi-IN';
@@ -1395,6 +1409,10 @@ export default function DigitalLabApp() {
             utter.onstart = () => {
               if (playTokenRef.current === token) {
                 setActiveSentenceIdx(sIdx);
+                if (!actionCued) {
+                  actionCued = true;
+                  startSingleActionNow();
+                }
               }
             };
             if (sIdx === speechSentences.length - 1) {
@@ -1403,10 +1421,20 @@ export default function DigitalLabApp() {
             }
             synth.speak(utter);
           });
+          // Fallback if browser speechSynthesis never fires onstart within 250ms
+          const fallbackCue = globalThis.setTimeout(() => {
+            if (!actionCued && playTokenRef.current === token && isPlayingRef.current) {
+              actionCued = true;
+              startSingleActionNow();
+            }
+          }, 250) as unknown as number;
+          actionTimersRef.current.push(fallbackCue);
         } else {
+          startSingleActionNow();
           handleNarrationFinished();
         }
       } else {
+        startSingleActionNow();
         advanceTimeoutRef.current = globalThis.setTimeout(
           handleNarrationFinished,
           3600
@@ -1414,12 +1442,12 @@ export default function DigitalLabApp() {
       }
     },
     [
+      executeSingleStepAction,
       fetchTtsBuffer,
       labSettings.speechPitch,
       labSettings.speechVoiceURI,
       playWebAudioBuffer,
       playbackRate,
-      runStaggeredActions,
       stopCurrentAudio,
       stopDoubtAudio,
       tryScheduleNextStep,
@@ -1508,7 +1536,7 @@ export default function DigitalLabApp() {
       setIsPlaying(true);
       isPlayingRef.current = true;
       if (pending && pending.actions.length > 0) {
-        runStaggeredActions(
+        executeSingleStepAction(
           plan,
           pending.stepIdx,
           pending.actions,
@@ -1517,9 +1545,9 @@ export default function DigitalLabApp() {
           token
         );
       }
-      const sentenceCount =
-        plan.steps[currentStepIdx]?.narrationPairs?.length || 1;
-      playWebAudioBuffer(webAudioBufferRef.current, webAudioOffsetRef.current, token, sentenceCount, () => {
+      const captionSentences =
+        plan.steps[currentStepIdx]?.narrationPairs?.map((p) => p.caption) ?? [''];
+      playWebAudioBuffer(webAudioBufferRef.current, webAudioOffsetRef.current, token, captionSentences, () => {
         if (playTokenRef.current !== token) return;
         if (speechProgressTimerRef.current) {
           globalThis.clearInterval(speechProgressTimerRef.current);
@@ -1535,10 +1563,10 @@ export default function DigitalLabApp() {
     }
   }, [
     currentStepIdx,
+    executeSingleStepAction,
     plan,
     playStepNarration,
     playWebAudioBuffer,
-    runStaggeredActions,
     stopDoubtAudio,
     tryScheduleNextStep,
   ]);
@@ -2118,6 +2146,7 @@ export default function DigitalLabApp() {
         circuit={circuit}
         inputs={inputs}
         simulation={simulation}
+        isGuideAnimating={isPlaying && !stepActionsDoneRef.current}
         onClose={() => setActiveDrawer('none')}
         onEquationChange={setEquation}
         onChangeInputMap={(variable, swIdx) =>
@@ -2125,6 +2154,7 @@ export default function DigitalLabApp() {
         }
         onChangeOutputLed={setOutputLed}
         onApplySwitchState={handleApplySwitchState}
+        onHighlightNode={(nodeId) => setHighlightNodeId(nodeId)}
       />
 
       <ExperimentGuideDrawer
@@ -2191,7 +2221,7 @@ export default function DigitalLabApp() {
         onReplayStep={handleReplayStep}
         onJumpStep={handleJumpStep}
         onCycleRate={() =>
-          setPlaybackRate((r) => (r === 1 ? 1.25 : r === 1.25 ? 0.85 : 1))
+          setPlaybackRate((r) => (r === 0.75 ? 1 : r === 1 ? 1.25 : r === 1.25 ? 1.5 : 0.75))
         }
         onToggleTtsMute={() => setTtsMuted((m) => !m)}
         onExitPlan={handleExitPlan}

@@ -86,6 +86,8 @@ export interface CircuitWarning {
   key: string;
   level: 'warn' | 'bad';
   msg: string;
+  focusNodeId?: string;
+  icId?: string;
 }
 
 export interface GateTraceEntry {
@@ -101,11 +103,19 @@ export interface GateTraceEntry {
   outNodeId: string;
   powered: boolean;
   value: 0 | 1 | undefined;
+  /** Three-valued strict simulation value (undefined if unpowered, floating input, or contention) */
+  strictValue?: 0 | 1 | undefined;
+  /** Reason when strictValue is undefined */
+  reason?: string;
   connectedLeds: number[];
 }
 
 export interface SimulationResult {
   leds: number[];
+  /** Three-valued LED states (0 | 1 | undefined) for truth table & verifier (never coerces undefined to 0) */
+  ledStates: LogicLevel[];
+  /** Human-readable reason when ledStates[i] is undefined or 'X' */
+  ledReasons: (string | undefined)[];
   /** Decoded BCD digits for DIS0..DIS3 (0..15 or null if unconnected) */
   sevenSeg: (number | null)[];
   probeValue: LogicLevel;
@@ -140,6 +150,8 @@ export interface ExperimentStep {
   narrationCaption?: string;
   /** Sentence-aligned { caption, speech } pairs */
   narrationPairs?: NarrationPair[];
+  /** R4 expected netlist fingerprint after executing this step */
+  expectedNetlistHash?: string;
   cameraFocus: CameraPreset;
   actions: ExperimentAction[];
 }

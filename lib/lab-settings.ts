@@ -71,6 +71,7 @@ export interface LabSettings {
   speechPitch: number;
   geminiVoiceName: GeminiVoiceName;
   defaultPlaybackRate: PlaybackRateOption;
+  pauseAfterEveryStep: boolean;
   sfxEnabled: boolean;
   benchTheme: BenchThemeId;
   lowQuality3D: boolean;
@@ -88,6 +89,7 @@ export const DEFAULT_LAB_SETTINGS: LabSettings = {
   speechPitch: 1,
   geminiVoiceName: 'Kore',
   defaultPlaybackRate: 1,
+  pauseAfterEveryStep: false,
   sfxEnabled: true,
   benchTheme: 'blueprint',
   lowQuality3D: false,
@@ -255,6 +257,8 @@ export function loadLabSettings(): LabSettings {
           : 'auto';
     const lowBandwidthMode =
       typeof parsed.lowBandwidthMode === 'boolean' ? parsed.lowBandwidthMode : false;
+    const pauseAfterEveryStep =
+      typeof parsed.pauseAfterEveryStep === 'boolean' ? parsed.pauseAfterEveryStep : false;
 
     return {
       modelPreference,
@@ -264,6 +268,7 @@ export function loadLabSettings(): LabSettings {
       speechPitch,
       geminiVoiceName,
       defaultPlaybackRate,
+      pauseAfterEveryStep,
       sfxEnabled,
       benchTheme,
       lowQuality3D: graphicsMode === 'low' ? true : lowQuality3D,

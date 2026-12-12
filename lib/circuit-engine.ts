@@ -387,6 +387,34 @@ export function simulateCircuit(
     return undefined;
   };
 
+  // Strict three-valued evaluation (P3: unpowered/floating/contention/unconnected = undefined)
+  const strictGateValues = new Map<string, 0 | 1 | undefined>();
+  const strictGateReasons = new Map<string, string>();
+  const resolveStrictNet = (root: string): LogicLevel => {
+    let has0 = false;
+    let has1 = false;
+    const s = sources.get(root);
+    if (s) {
+      for (const v of s) {
+        if (v) has1 = true;
+        else has0 = true;
+      }
+    }
+    const d = drivers.get(root);
+    if (d) {
+      for (const key of d) {
+        const o = strictGateValues.get(key);
+        if (o === undefined) continue;
+        if (o) has1 = true;
+        else has0 = true;
+      }
+    }
+    if (has0 && has1) return 'X';
+    if (has1) return 1;
+    if (has0) return 0;
+    return undefined;
+  };
+
   let converged = false;
   for (let iter = 0; iter < 100; iter++) {
     let changed = false;
@@ -396,6 +424,11 @@ export function simulateCircuit(
           gateMemory.delete(g.key);
           changed = true;
         }
+        strictGateValues.set(g.key, undefined);
+        strictGateReasons.set(
+          g.key,
+          isShort ? '+5V and GND are shorted' : `IC ${g.ic.type} is unpowered (missing +5V or GND)`
+        );
         continue;
       }
       // In real 74LS TTL logic, an open/floating input reads as HIGH (1)
@@ -407,6 +440,35 @@ export function simulateCircuit(
       if (gateMemory.get(g.key) !== outVal) {
         gateMemory.set(g.key, outVal);
         changed = true;
+      }
+
+      // Strict three-valued evaluation
+      const strictIns: number[] = [];
+      let strictReason: string | undefined;
+      for (let pi = 0; pi < g.inRoots.length; pi++) {
+        const sv = resolveStrictNet(g.inRoots[pi]);
+        if (sv === undefined) {
+          strictReason = `Floating input on ${g.ic.type} Gate ${g.gi + 1} (Pin ${g.inputPins[pi]})`;
+          break;
+        }
+        if (sv === 'X') {
+          strictReason = `Bus contention on ${g.ic.type} Gate ${g.gi + 1} (Pin ${g.inputPins[pi]})`;
+          break;
+        }
+        strictIns.push(sv);
+      }
+      if (strictReason) {
+        if (strictGateValues.get(g.key) !== undefined || !strictGateReasons.has(g.key)) {
+          strictGateValues.set(g.key, undefined);
+          strictGateReasons.set(g.key, strictReason);
+        }
+      } else {
+        const strictOut = (evalLogicFn(g.fn, strictIns) ? 1 : 0) as 0 | 1;
+        if (strictGateValues.get(g.key) !== strictOut) {
+          strictGateValues.set(g.key, strictOut);
+          strictGateReasons.delete(g.key);
+          changed = true;
+        }
       }
     }
     if (!changed) {
@@ -425,11 +487,35 @@ export function simulateCircuit(
 
   // Output LEDs O0..O15
   const leds: number[] = [];
+  const ledStates: LogicLevel[] = [];
+  const ledReasons: (string | undefined)[] = [];
   const ledRoots: string[] = [];
   for (let i = 0; i < 16; i++) {
     const rt = rootOf(`t:l${i}`);
     ledRoots.push(rt);
     leds.push(resolveNet(rt) === 1 ? 1 : 0);
+
+    if (isShort) {
+      ledStates.push(undefined);
+      ledReasons.push('+5V and GND are shorted');
+    } else if (!wiredRoots.has(rt)) {
+      ledStates.push(undefined);
+      ledReasons.push(`LED O${i} is not connected`);
+    } else {
+      const sv = resolveStrictNet(rt);
+      if (sv === 0 || sv === 1) {
+        ledStates.push(sv);
+        ledReasons.push(undefined);
+      } else if (sv === 'X') {
+        ledStates.push(undefined);
+        ledReasons.push('Bus contention: two outputs driving the same net');
+      } else {
+        ledStates.push(undefined);
+        const drv = drivers.get(rt);
+        const drvReason = drv?.map((k) => strictGateReasons.get(k)).find(Boolean);
+        ledReasons.push(drvReason ?? `LED O${i} has no active driver (floating)`);
+      }
+    }
   }
 
   // 4-Digit BCD Seven-Segment Displays DIS0..DIS3 (A=1, B=2, C=4, D=8)
@@ -463,6 +549,8 @@ export function simulateCircuit(
           key: `pwr:${info.ic.id}`,
           level: 'warn',
           msg: `IC ${info.ic.type} at BB${info.ic.board + 1} Col ${info.ic.col + 1} is missing ${missing}.`,
+          focusNodeId: icPinNode(info.ic, !info.hasVcc ? 14 : 7),
+          icId: info.ic.id,
         });
       }
     }
@@ -474,12 +562,15 @@ export function simulateCircuit(
     if (!g.powered) continue;
     const isGateUsed = wiredRoots.has(g.outRoot) || g.inRoots.some((r) => wiredRoots.has(r));
     if (!isGateUsed) continue;
-    if (g.inRoots.some((r) => resolveNet(r) === undefined) && floatCount < 4) {
+    const floatPinIdx = g.inRoots.findIndex((r) => resolveNet(r) === undefined);
+    if (floatPinIdx >= 0 && floatCount < 4) {
       floatCount++;
       warnings.push({
         key: `flt:${g.key}`,
         level: 'warn',
-        msg: `${g.ic.type} Gate ${g.gi + 1} (Pin ${g.outputPin}) has a floating input (TTL defaults to 1).`,
+        msg: `${g.ic.type} Gate ${g.gi + 1} (Pin ${g.inputPins[floatPinIdx]}) has a floating input (TTL defaults to 1).`,
+        focusNodeId: icPinNode(g.ic, g.inputPins[floatPinIdx]),
+        icId: g.ic.id,
       });
     }
   }
@@ -489,10 +580,14 @@ export function simulateCircuit(
   for (const root of new Set([...sources.keys(), ...drivers.keys()])) {
     if (!isShort && resolveNet(root) === 'X' && !fought.has(root) && fought.size < 3) {
       fought.add(root);
+      const drvKey = drivers.get(root)?.[0];
+      const drvGate = drvKey ? gates.find((g) => g.key === drvKey) : undefined;
       warnings.push({
         key: `clash:${root}`,
         level: 'bad',
         msg: 'Bus contention: two outputs are driving the same wire to opposite logic levels.',
+        focusNodeId: drvGate?.outNodeId,
+        icId: drvGate?.ic.id,
       });
     }
   }
@@ -508,6 +603,7 @@ export function simulateCircuit(
         }
       }
       const rawVal = gateMemory.get(g.key);
+      const strictVal = strictGateValues.get(g.key);
       return {
         key: g.key,
         icId: g.ic.id,
@@ -521,12 +617,16 @@ export function simulateCircuit(
         outNodeId: g.outNodeId,
         powered: g.powered,
         value: rawVal === 0 || rawVal === 1 ? rawVal : undefined,
+        strictValue: strictVal === 0 || strictVal === 1 ? strictVal : undefined,
+        reason: strictGateReasons.get(g.key),
         connectedLeds,
       };
     });
 
   return {
     leds,
+    ledStates,
+    ledReasons,
     sevenSeg,
     probeValue,
     warnings,
@@ -537,6 +637,7 @@ export function simulateCircuit(
 
 /**
  * Returns sorted lists of switch indices (0..15) and LED indices (0..15) wired in the circuit.
+ * Uses natural ascending order (I0, I1, I2, ... I10) per P4.
  */
 export function getWiredIO(circuit: CircuitState): { ins: number[]; outs: number[] } {
   const ins = new Set<number>();
@@ -550,16 +651,105 @@ export function getWiredIO(circuit: CircuitState): { ins: number[]; outs: number
     }
   }
   return {
-    ins: [...ins].sort((a, b) => b - a), // DL-ADTKP convention: higher index (e.g., I9 then I8) first!
-    outs: [...outs].sort((a, b) => b - a),
+    ins: [...ins].sort((a, b) => a - b),
+    outs: [...outs].sort((a, b) => a - b),
   };
+}
+
+/**
+ * Detects connected switches and LEDs in manual mode by tracing electrical nets:
+ * - Inputs: switches whose net reaches at least one IC input pin or an output terminal.
+ * - Outputs: LEDs whose net is driven by a gate output or a switch.
+ */
+export function detectConnectedIO(circuit: CircuitState): {
+  ins: number[];
+  outs: number[];
+  deadEndIns: number[];
+  unloadedGateOutputs: { icId: string; icType: ICType; pin: number; nodeId: string }[];
+} {
+  const find = buildUnionFind(circuit.wires);
+  const rootOf = (id: string) => find(netKey(id));
+
+  const wiredRoots = new Set<string>();
+  for (const w of circuit.wires) {
+    wiredRoots.add(rootOf(w.a));
+    wiredRoots.add(rootOf(w.b));
+  }
+
+  const gateInputRoots = new Set<string>();
+  const gateOutputRoots = new Set<string>();
+  const gateOutputs: { icId: string; icType: ICType; pin: number; nodeId: string; root: string; inRoots: string[] }[] = [];
+
+  for (const ic of circuit.ics) {
+    const def = IC_DEFS[ic.type];
+    if (!def) continue;
+    for (const pins of def.gates) {
+      const inPins = pins.slice(0, -1);
+      const outPin = pins[pins.length - 1];
+      const inRoots = inPins.map((p) => rootOf(icPinNode(ic, p)));
+      for (const r of inRoots) gateInputRoots.add(r);
+      const outNodeId = icPinNode(ic, outPin);
+      const outRoot = rootOf(outNodeId);
+      gateOutputRoots.add(outRoot);
+      gateOutputs.push({ icId: ic.id, icType: ic.type, pin: outPin, nodeId: outNodeId, root: outRoot, inRoots });
+    }
+  }
+
+  const outputRoots = new Set<string>();
+  const outs: number[] = [];
+  const switchRoots = new Set<string>();
+  for (let i = 0; i < 16; i++) {
+    const swR = rootOf(`t:s${i}`);
+    if (wiredRoots.has(swR)) switchRoots.add(swR);
+  }
+
+  for (let i = 0; i < 16; i++) {
+    const lR = rootOf(`t:l${i}`);
+    if (!wiredRoots.has(lR)) continue;
+    outputRoots.add(lR);
+    if (gateOutputRoots.has(lR) || switchRoots.has(lR)) {
+      outs.push(i);
+    }
+  }
+  for (let d = 0; d < 4; d++) {
+    for (const bit of ['A', 'B', 'C', 'D']) {
+      const dR = rootOf(`t:d${d}:${bit}`);
+      if (wiredRoots.has(dR)) outputRoots.add(dR);
+    }
+  }
+
+  const ins: number[] = [];
+  const deadEndIns: number[] = [];
+  for (let i = 0; i < 16; i++) {
+    const swR = rootOf(`t:s${i}`);
+    if (!wiredRoots.has(swR)) continue;
+    if (gateInputRoots.has(swR) || outputRoots.has(swR)) {
+      ins.push(i);
+    } else {
+      deadEndIns.push(i);
+    }
+  }
+
+  const unloadedGateOutputs = gateOutputs
+    .filter(
+      (g) =>
+        (wiredRoots.has(g.root) || g.inRoots.some((r) => wiredRoots.has(r))) &&
+        !gateInputRoots.has(g.root) &&
+        !outputRoots.has(g.root)
+    )
+    .map(({ icId, icType, pin, nodeId }) => ({ icId, icType, pin, nodeId }));
+
+  return { ins, outs, deadEndIns, unloadedGateOutputs };
 }
 
 export interface CircuitSweepRow {
   mask: number;
   bits: number[];
   leds: number[];
+  ledStates: LogicLevel[];
+  ledReasons: (string | undefined)[];
   gateValues: Record<string, 0 | 1 | undefined>;
+  strictGateValues: Record<string, 0 | 1 | undefined>;
 }
 
 /**
@@ -588,14 +778,19 @@ export function sweepCircuitTruthTable(
     if (mask === 0) latestTraces = res.gateTraces;
 
     const gateValues: Record<string, 0 | 1 | undefined> = {};
+    const strictGateValues: Record<string, 0 | 1 | undefined> = {};
     for (const gt of res.gateTraces) {
       gateValues[gt.key] = gt.value;
+      strictGateValues[gt.key] = gt.strictValue;
     }
     rows.push({
       mask,
       bits,
       leds: res.leds,
+      ledStates: res.ledStates,
+      ledReasons: res.ledReasons,
       gateValues,
+      strictGateValues,
     });
   }
 
